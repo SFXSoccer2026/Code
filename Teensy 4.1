@@ -1,1 +1,1579 @@
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
 
+Adafruit_MPU6050 mpu;
+
+
+// ATmega328PB line controller
+
+const byte LINE_CONTROLLER_ADDRESS = 0x12;
+
+bool lineDetected = false;
+byte lineDirection = 0;
+int lineStrength = 0;
+
+unsigned long lastLineUpdate = 0;
+
+const unsigned long LINE_TIMEOUT = 100;
+
+
+// Line directions
+//
+// 0 = no line
+// 1 = front
+// 2 = front right
+// 3 = right
+// 4 = back right
+// 5 = back
+// 6 = back left
+// 7 = left
+// 8 = front left
+
+
+// Ball sensors
+// A1 is the front sensor
+// Sensors go clockwise
+
+const int irPins[16] = {
+  23, 22, 21, 20,
+  17, 16, 15, 14,
+  13, 41, 40, 39,
+  38, 37, 36, 35
+};
+
+
+// Angle of each ball sensor
+
+const float sensorAngle[16] = {
+  0.0,
+  22.5,
+  45.0,
+  67.5,
+  90.0,
+  112.5,
+  135.0,
+  157.5,
+  180.0,
+  202.5,
+  225.0,
+  247.5,
+  270.0,
+  292.5,
+  315.0,
+  337.5
+};
+
+
+// Start button
+
+const int START_BUTTON = 30;
+
+bool robotRunning = false;
+bool lastButtonState = HIGH;
+
+
+// Motor settings
+
+const int MAX_SPEED = 150;
+const int MAX_TURN = 70;
+
+
+// How far behind the ball we want to get
+
+const float BEHIND_OFFSET = 180.0;
+
+
+// How strongly the robot turns
+
+const float TURN_GAIN = 1.2;
+
+
+// Gyro
+
+float gyroZOffset = 0;
+float heading = 0;
+
+unsigned long lastGyroTime = 0;
+
+
+// Ball information
+
+bool ballDetected[16];
+
+int irStrength[16];
+
+int sensorCount = 0;
+
+int ballStrength = 0;
+
+float ballAngle = 0;
+
+float filteredBallAngle = 0;
+
+String ballDirection;
+
+
+// Remember the ball for a short time
+
+unsigned long lastBallSeen = 0;
+
+const unsigned long BALL_MEMORY_TIME = 100;
+
+
+// Number of readings for each ball sensor
+
+const int IR_SAMPLES = 5;
+
+
+// Start the robot
+
+void setup() {
+
+  Serial.begin(115200);
+
+  // Serial1 uses pins 0 and 1
+
+  Serial1.begin(115200);
+
+
+  // Set up the ball sensors
+
+  for (int i = 0; i < 16; i++) {
+
+    pinMode(irPins[i], INPUT);
+
+    ballDetected[i] = false;
+
+    irStrength[i] = 0;
+  }
+
+
+  // Start button
+
+  pinMode(
+    START_BUTTON,
+    INPUT_PULLUP
+  );
+
+
+  // Motor 1
+
+  pinMode(2, OUTPUT);
+  pinMode(3, OUTPUT);
+  pinMode(4, OUTPUT);
+
+
+  // Motor 2
+
+  pinMode(5, OUTPUT);
+  pinMode(6, OUTPUT);
+  pinMode(7, OUTPUT);
+
+
+  // Motor 3
+
+  pinMode(8, OUTPUT);
+  pinMode(9, OUTPUT);
+  pinMode(10, OUTPUT);
+
+
+  // Motor 4
+
+  pinMode(24, OUTPUT);
+  pinMode(25, OUTPUT);
+  pinMode(29, OUTPUT);
+
+
+  // Stop the motors
+
+  stopMotors();
+
+
+  // Start I2C
+
+  Wire.begin();
+
+  Wire.setClock(400000);
+
+
+  // Start the MPU6050
+
+  if (!mpu.begin(0x68)) {
+
+    Serial.println(
+      "MPU6050 not found!"
+    );
+
+    Serial1.println(
+      "MPU6050 not found!"
+    );
+
+    while (1) {
+
+      delay(100);
+    }
+  }
+
+
+  mpu.setAccelerometerRange(
+    MPU6050_RANGE_8_G
+  );
+
+  mpu.setGyroRange(
+    MPU6050_RANGE_500_DEG
+  );
+
+  mpu.setFilterBandwidth(
+    MPU6050_BAND_5_HZ
+  );
+
+
+  // Keep the robot still while
+  // the gyro calibrates
+
+  Serial.println(
+    "Keep robot still..."
+  );
+
+  Serial1.println(
+    "Keep robot still..."
+  );
+
+  delay(1000);
+
+  calibrateGyro();
+
+  lastGyroTime = micros();
+
+
+  // Check the line controller
+
+  readLineController();
+
+
+  Serial.println();
+  Serial.println("ROBOT READY");
+  Serial.println("Teensy 4.1");
+  Serial.println("RCJ-05 ball - Mode A");
+  Serial.println("Line controller - I2C 0x12");
+  Serial.println("MPU6050 - I2C 0x68");
+  Serial.println("All motors use PWM");
+  Serial.println("Serial1 - RX pin 0 / TX pin 1");
+  Serial.println("Press Button 1 to start");
+
+  Serial1.println();
+  Serial1.println("ROBOT READY");
+  Serial1.println("Press Button 1 to start");
+}
+
+
+// Main robot loop
+
+void loop() {
+
+  // Check the line first
+
+  readLineController();
+
+
+  // Line safety has priority
+
+  if (lineDetected) {
+
+    lineEscape();
+
+    printLineData();
+
+    delay(2);
+
+    return;
+  }
+
+
+  // Check the start button
+
+  checkStartButton();
+
+
+  // Don't move until started
+
+  if (!robotRunning) {
+
+    stopMotors();
+
+    delay(5);
+
+    return;
+  }
+
+
+  // Update the gyro
+
+  updateGyro();
+
+
+  // Read the ball
+
+  readBallSensors();
+
+
+  // No ball
+
+  if (sensorCount == 0) {
+
+    if (
+      millis() - lastBallSeen >
+      BALL_MEMORY_TIME
+    ) {
+
+      stopMotors();
+
+      printNoBall();
+
+      delay(5);
+
+      return;
+    }
+  }
+  else {
+
+    lastBallSeen =
+      millis();
+  }
+
+
+  // Work out where the ball is
+
+  calculateBallAngle();
+
+
+  // Move behind the ball
+
+  moveBehindBall();
+
+
+  // Print information
+
+  printBallData();
+
+
+  delay(5);
+}
+
+
+// Ask the ATmega for line information
+
+void readLineController() {
+
+  Wire.requestFrom(
+    LINE_CONTROLLER_ADDRESS,
+    (uint8_t)3
+  );
+
+
+  if (Wire.available() >= 3) {
+
+    byte detected =
+      Wire.read();
+
+    byte direction =
+      Wire.read();
+
+    byte strength =
+      Wire.read();
+
+
+    lineDetected =
+      detected == 1;
+
+    lineDirection =
+      direction;
+
+    lineStrength =
+      strength;
+
+    lastLineUpdate =
+      millis();
+  }
+
+
+  // If the ATmega stops responding,
+  // treat it as a safety problem
+
+  if (
+    millis() - lastLineUpdate >
+    LINE_TIMEOUT
+  ) {
+
+    lineDetected = true;
+
+    lineDirection = 0;
+
+    lineStrength = 255;
+  }
+}
+
+
+// Move away from the line
+
+void lineEscape() {
+
+  const int ESCAPE_SPEED = 140;
+
+
+  int motor1 = 0;
+  int motor2 = 0;
+  int motor3 = 0;
+  int motor4 = 0;
+
+
+  // Line at the front
+  // Move backwards
+
+  if (lineDirection == 1) {
+
+    motor1 = -ESCAPE_SPEED;
+    motor2 = -ESCAPE_SPEED;
+    motor3 = -ESCAPE_SPEED;
+    motor4 = -ESCAPE_SPEED;
+  }
+
+
+  // Line front right
+
+  else if (lineDirection == 2) {
+
+    motor1 = -ESCAPE_SPEED;
+    motor2 = -ESCAPE_SPEED / 2;
+    motor3 = -ESCAPE_SPEED / 2;
+    motor4 = -ESCAPE_SPEED;
+  }
+
+
+  // Line on the right
+  // Strafe left
+
+  else if (lineDirection == 3) {
+
+    motor1 = -ESCAPE_SPEED;
+    motor2 = ESCAPE_SPEED;
+    motor3 = ESCAPE_SPEED;
+    motor4 = -ESCAPE_SPEED;
+  }
+
+
+  // Line back right
+
+  else if (lineDirection == 4) {
+
+    motor1 = ESCAPE_SPEED;
+    motor2 = ESCAPE_SPEED / 2;
+    motor3 = ESCAPE_SPEED / 2;
+    motor4 = ESCAPE_SPEED;
+  }
+
+
+  // Line at the back
+  // Move forwards
+
+  else if (lineDirection == 5) {
+
+    motor1 = ESCAPE_SPEED;
+    motor2 = ESCAPE_SPEED;
+    motor3 = ESCAPE_SPEED;
+    motor4 = ESCAPE_SPEED;
+  }
+
+
+  // Line back left
+
+  else if (lineDirection == 6) {
+
+    motor1 = ESCAPE_SPEED;
+    motor2 = ESCAPE_SPEED / 2;
+    motor3 = ESCAPE_SPEED / 2;
+    motor4 = ESCAPE_SPEED;
+  }
+
+
+  // Line on the left
+  // Strafe right
+
+  else if (lineDirection == 7) {
+
+    motor1 = ESCAPE_SPEED;
+    motor2 = -ESCAPE_SPEED;
+    motor3 = -ESCAPE_SPEED;
+    motor4 = ESCAPE_SPEED;
+  }
+
+
+  // Line front left
+
+  else if (lineDirection == 8) {
+
+    motor1 = -ESCAPE_SPEED;
+    motor2 = -ESCAPE_SPEED / 2;
+    motor3 = -ESCAPE_SPEED / 2;
+    motor4 = -ESCAPE_SPEED;
+  }
+
+
+  // Unknown direction
+  // Move backwards
+
+  else {
+
+    motor1 = -ESCAPE_SPEED;
+    motor2 = -ESCAPE_SPEED;
+    motor3 = -ESCAPE_SPEED;
+    motor4 = -ESCAPE_SPEED;
+  }
+
+
+  setMotor1(
+    constrain(
+      motor1,
+      -255,
+      255
+    )
+  );
+
+  setMotor2(
+    constrain(
+      motor2,
+      -255,
+      255
+    )
+  );
+
+  setMotor3(
+    constrain(
+      motor3,
+      -255,
+      255
+    )
+  );
+
+  setMotor4(
+    constrain(
+      motor4,
+      -255,
+      255
+    )
+  );
+}
+
+
+// Check Button 1
+
+void checkStartButton() {
+
+  bool buttonState =
+    digitalRead(
+      START_BUTTON
+    );
+
+
+  // Button has just been pressed
+
+  if (
+    lastButtonState == HIGH &&
+    buttonState == LOW
+  ) {
+
+    robotRunning =
+      !robotRunning;
+
+
+    if (robotRunning) {
+
+      heading = 0;
+
+      filteredBallAngle = 0;
+
+      Serial.println(
+        "ROBOT STARTED"
+      );
+
+      Serial1.println(
+        "ROBOT STARTED"
+      );
+    }
+
+    else {
+
+      stopMotors();
+
+      Serial.println(
+        "ROBOT STOPPED"
+      );
+
+      Serial1.println(
+        "ROBOT STOPPED"
+      );
+    }
+
+
+    delay(200);
+  }
+
+
+  lastButtonState =
+    buttonState;
+}
+
+
+// Read the 16 ball sensors
+
+void readBallSensors() {
+
+  sensorCount = 0;
+
+  ballStrength = 0;
+
+
+  for (int i = 0; i < 16; i++) {
+
+    int lowCount = 0;
+
+
+    // Take several readings because
+    // the RCJ-05 ball is pulsed
+
+    for (
+      int sample = 0;
+      sample < IR_SAMPLES;
+      sample++
+    ) {
+
+      if (
+        digitalRead(
+          irPins[i]
+        ) == LOW
+      ) {
+
+        lowCount++;
+      }
+
+      delayMicroseconds(100);
+    }
+
+
+    // Turn the reading into a percentage
+
+    irStrength[i] =
+      (lowCount * 100) /
+      IR_SAMPLES;
+
+
+    // Check if this sensor sees the ball
+
+    if (
+      lowCount >=
+      (IR_SAMPLES / 2 + 1)
+    ) {
+
+      ballDetected[i] =
+        true;
+
+      sensorCount++;
+    }
+
+    else {
+
+      ballDetected[i] =
+        false;
+    }
+  }
+
+
+  // Work out the overall ball strength
+
+  if (sensorCount > 0) {
+
+    int totalStrength = 0;
+
+
+    for (int i = 0; i < 16; i++) {
+
+      if (ballDetected[i]) {
+
+        totalStrength +=
+          irStrength[i];
+      }
+    }
+
+
+    ballStrength =
+      totalStrength /
+      sensorCount;
+  }
+
+  else {
+
+    ballStrength = 0;
+  }
+}
+
+
+// Work out the ball angle
+
+void calculateBallAngle() {
+
+  float x = 0;
+
+  float y = 0;
+
+
+  for (int i = 0; i < 16; i++) {
+
+    if (ballDetected[i]) {
+
+      float angle =
+        sensorAngle[i] *
+        PI /
+        180.0;
+
+
+      // Stronger sensors have more effect
+
+      float weight =
+        irStrength[i] /
+        100.0;
+
+
+      x +=
+        cos(angle) *
+        weight;
+
+
+      y +=
+        sin(angle) *
+        weight;
+    }
+  }
+
+
+  float newAngle =
+    atan2(
+      y,
+      x
+    ) *
+    180.0 /
+    PI;
+
+
+  if (newAngle < 0) {
+
+    newAngle += 360;
+  }
+
+
+  ballAngle =
+    newAngle;
+
+
+  // Smooth the ball direction
+
+  filteredBallAngle =
+    smoothAngle(
+      filteredBallAngle,
+      ballAngle,
+      0.35
+    );
+
+
+  ballAngle =
+    filteredBallAngle;
+
+
+  // Work out the direction
+
+  if (
+    ballAngle >= 337.5 ||
+    ballAngle < 22.5
+  ) {
+
+    ballDirection =
+      "FRONT";
+  }
+
+  else if (
+    ballAngle < 67.5
+  ) {
+
+    ballDirection =
+      "FRONT RIGHT";
+  }
+
+  else if (
+    ballAngle < 112.5
+  ) {
+
+    ballDirection =
+      "RIGHT";
+  }
+
+  else if (
+    ballAngle < 157.5
+  ) {
+
+    ballDirection =
+      "BACK RIGHT";
+  }
+
+  else if (
+    ballAngle < 202.5
+  ) {
+
+    ballDirection =
+      "BACK";
+  }
+
+  else if (
+    ballAngle < 247.5
+  ) {
+
+    ballDirection =
+      "BACK LEFT";
+  }
+
+  else if (
+    ballAngle < 292.5
+  ) {
+
+    ballDirection =
+      "LEFT";
+  }
+
+  else {
+
+    ballDirection =
+      "FRONT LEFT";
+  }
+}
+
+
+// Smooth the ball angle
+
+float smoothAngle(
+  float oldAngle,
+  float newAngle,
+  float amount
+) {
+
+  float difference =
+    newAngle -
+    oldAngle;
+
+
+  if (difference > 180) {
+
+    difference -= 360;
+  }
+
+
+  if (difference < -180) {
+
+    difference += 360;
+  }
+
+
+  float result =
+    oldAngle +
+    difference *
+    amount;
+
+
+  if (result >= 360) {
+
+    result -= 360;
+  }
+
+
+  if (result < 0) {
+
+    result += 360;
+  }
+
+
+  return result;
+}
+
+
+// Move behind the ball
+
+void moveBehindBall() {
+
+  float ball =
+    ballAngle;
+
+
+  if (ball > 180) {
+
+    ball -= 360;
+  }
+
+
+  // The target is behind the ball
+
+  float targetAngle =
+    ball +
+    BEHIND_OFFSET;
+
+
+  while (
+    targetAngle > 180
+  ) {
+
+    targetAngle -= 360;
+  }
+
+
+  while (
+    targetAngle < -180
+  ) {
+
+    targetAngle += 360;
+  }
+
+
+  // Work out the movement direction
+
+  float forward =
+    cos(
+      targetAngle *
+      PI /
+      180.0
+    );
+
+
+  float strafe =
+    sin(
+      targetAngle *
+      PI /
+      180.0
+    );
+
+
+  // Slow down when we are close to the ball
+
+  float speedScale;
+
+
+  if (ballStrength >= 80) {
+
+    speedScale = 0.45;
+  }
+
+  else if (ballStrength >= 60) {
+
+    speedScale = 0.65;
+  }
+
+  else if (ballStrength >= 40) {
+
+    speedScale = 0.80;
+  }
+
+  else {
+
+    speedScale = 1.0;
+  }
+
+
+  forward *=
+    MAX_SPEED *
+    speedScale;
+
+
+  strafe *=
+    MAX_SPEED *
+    speedScale;
+
+
+  // Turn towards the ball
+
+  float rotation =
+    ball *
+    TURN_GAIN;
+
+
+  rotation =
+    constrain(
+      rotation,
+      -MAX_TURN,
+      MAX_TURN
+    );
+
+
+  // Use the gyro to stop spinning
+
+  float gyroCorrection =
+    -heading *
+    0.8;
+
+
+  rotation +=
+    gyroCorrection;
+
+
+  rotation =
+    constrain(
+      rotation,
+      -MAX_TURN,
+      MAX_TURN
+    );
+
+
+  // Mix the four omni wheels
+
+  int motor1 =
+    forward +
+    strafe +
+    rotation;
+
+
+  int motor2 =
+    forward -
+    strafe -
+    rotation;
+
+
+  int motor3 =
+    forward -
+    strafe +
+    rotation;
+
+
+  int motor4 =
+    forward +
+    strafe -
+    rotation;
+
+
+  motor1 =
+    constrain(
+      motor1,
+      -255,
+      255
+    );
+
+  motor2 =
+    constrain(
+      motor2,
+      -255,
+      255
+    );
+
+  motor3 =
+    constrain(
+      motor3,
+      -255,
+      255
+    );
+
+  motor4 =
+    constrain(
+      motor4,
+      -255,
+      255
+    );
+
+
+  setMotor1(motor1);
+  setMotor2(motor2);
+  setMotor3(motor3);
+  setMotor4(motor4);
+}
+
+
+// Motor 1
+
+void setMotor1(int speed) {
+
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+
+  if (speed > 0) {
+
+    digitalWrite(2, HIGH);
+    digitalWrite(3, LOW);
+
+    analogWrite(
+      4,
+      speed
+    );
+  }
+
+  else if (speed < 0) {
+
+    digitalWrite(2, LOW);
+    digitalWrite(3, HIGH);
+
+    analogWrite(
+      4,
+      -speed
+    );
+  }
+
+  else {
+
+    digitalWrite(2, LOW);
+    digitalWrite(3, LOW);
+
+    analogWrite(
+      4,
+      0
+    );
+  }
+}
+
+
+// Motor 2
+
+void setMotor2(int speed) {
+
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+
+  if (speed > 0) {
+
+    digitalWrite(5, HIGH);
+    digitalWrite(6, LOW);
+
+    analogWrite(
+      7,
+      speed
+    );
+  }
+
+  else if (speed < 0) {
+
+    digitalWrite(5, LOW);
+    digitalWrite(6, HIGH);
+
+    analogWrite(
+      7,
+      -speed
+    );
+  }
+
+  else {
+
+    digitalWrite(5, LOW);
+    digitalWrite(6, LOW);
+
+    analogWrite(
+      7,
+      0
+    );
+  }
+}
+
+
+// Motor 3
+
+void setMotor3(int speed) {
+
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+
+  if (speed > 0) {
+
+    digitalWrite(8, HIGH);
+    digitalWrite(9, LOW);
+
+    analogWrite(
+      10,
+      speed
+    );
+  }
+
+  else if (speed < 0) {
+
+    digitalWrite(8, LOW);
+    digitalWrite(9, HIGH);
+
+    analogWrite(
+      10,
+      -speed
+    );
+  }
+
+  else {
+
+    digitalWrite(8, LOW);
+    digitalWrite(9, LOW);
+
+    analogWrite(
+      10,
+      0
+    );
+  }
+}
+
+
+// Motor 4
+
+void setMotor4(int speed) {
+
+  speed =
+    constrain(
+      speed,
+      -255,
+      255
+    );
+
+
+  if (speed > 0) {
+
+    digitalWrite(24, HIGH);
+    digitalWrite(25, LOW);
+
+    analogWrite(
+      29,
+      speed
+    );
+  }
+
+  else if (speed < 0) {
+
+    digitalWrite(24, LOW);
+    digitalWrite(25, HIGH);
+
+    analogWrite(
+      29,
+      -speed
+    );
+  }
+
+  else {
+
+    digitalWrite(24, LOW);
+    digitalWrite(25, LOW);
+
+    analogWrite(
+      29,
+      0
+    );
+  }
+}
+
+
+// Stop all motors
+
+void stopMotors() {
+
+  setMotor1(0);
+  setMotor2(0);
+  setMotor3(0);
+  setMotor4(0);
+}
+
+
+// Calibrate the gyro
+
+void calibrateGyro() {
+
+  const int samples = 500;
+
+  float total = 0;
+
+
+  sensors_event_t accel;
+  sensors_event_t gyro;
+  sensors_event_t temp;
+
+
+  for (
+    int i = 0;
+    i < samples;
+    i++
+  ) {
+
+    mpu.getEvent(
+      &accel,
+      &gyro,
+      &temp
+    );
+
+
+    // Convert rad/s to degrees/s
+
+    total +=
+      gyro.gyro.z *
+      57.295779513f;
+
+
+    delay(2);
+  }
+
+
+  gyroZOffset =
+    total /
+    samples;
+
+
+  heading = 0;
+}
+
+
+// Update the gyro
+
+void updateGyro() {
+
+  unsigned long now =
+    micros();
+
+
+  float dt =
+    (now - lastGyroTime) /
+    1000000.0;
+
+
+  lastGyroTime =
+    now;
+
+
+  if (
+    dt <= 0 ||
+    dt > 0.1
+  ) {
+
+    return;
+  }
+
+
+  sensors_event_t accel;
+  sensors_event_t gyro;
+  sensors_event_t temp;
+
+
+  mpu.getEvent(
+    &accel,
+    &gyro,
+    &temp
+  );
+
+
+  float gyroZ =
+    gyro.gyro.z *
+    57.295779513f;
+
+
+  gyroZ -=
+    gyroZOffset;
+
+
+  heading +=
+    gyroZ *
+    dt;
+
+
+  // Keep heading between -180 and 180
+
+  if (heading > 180) {
+
+    heading -= 360;
+  }
+
+
+  if (heading < -180) {
+
+    heading += 360;
+  }
+}
+
+
+// Print line information
+
+void printLineData() {
+
+  Serial.print("LINE: ");
+
+  Serial.print(
+    getLineDirectionName()
+  );
+
+  Serial.print(" | Strength: ");
+
+  Serial.println(
+    lineStrength
+  );
+
+
+  Serial1.print("LINE: ");
+
+  Serial1.print(
+    getLineDirectionName()
+  );
+
+  Serial1.print(" | Strength: ");
+
+  Serial1.println(
+    lineStrength
+  );
+}
+
+
+// Get the line direction
+
+const char* getLineDirectionName() {
+
+  switch (lineDirection) {
+
+    case 1:
+      return "FRONT";
+
+    case 2:
+      return "FRONT RIGHT";
+
+    case 3:
+      return "RIGHT";
+
+    case 4:
+      return "BACK RIGHT";
+
+    case 5:
+      return "BACK";
+
+    case 6:
+      return "BACK LEFT";
+
+    case 7:
+      return "LEFT";
+
+    case 8:
+      return "FRONT LEFT";
+
+    default:
+      return "UNKNOWN";
+  }
+}
+
+
+// Print ball information
+
+void printBallData() {
+
+  Serial.print("Ball: ");
+
+  Serial.print(
+    ballAngle,
+    1
+  );
+
+  Serial.print(" deg | ");
+
+  Serial.print(
+    ballDirection
+  );
+
+  Serial.print(" | Strength: ");
+
+  Serial.print(
+    ballStrength
+  );
+
+  Serial.print("% | Sensors: ");
+
+  Serial.print(
+    sensorCount
+  );
+
+  Serial.print(" | Heading: ");
+
+  Serial.println(
+    heading,
+    1
+  );
+
+
+  // Print the strength from each sensor
+
+  Serial.print("A:");
+
+
+  for (int i = 0; i < 16; i++) {
+
+    Serial.print(
+      irStrength[i]
+    );
+
+
+    if (i < 15) {
+
+      Serial.print(",");
+    }
+  }
+
+
+  Serial.println();
+
+
+  // Send the same information to Serial1
+
+  Serial1.print("Ball: ");
+
+  Serial1.print(
+    ballAngle,
+    1
+  );
+
+  Serial1.print(" deg | ");
+
+  Serial1.print(
+    ballDirection
+  );
+
+  Serial1.print(" | Strength: ");
+
+  Serial1.print(
+    ballStrength
+  );
+
+  Serial1.print("% | Sensors: ");
+
+  Serial1.print(
+    sensorCount
+  );
+
+  Serial1.print(" | Heading: ");
+
+  Serial1.println(
+    heading,
+    1
+  );
+}
+
+
+// Print when there is no ball
+
+void printNoBall() {
+
+  Serial.println(
+    "NO BALL"
+  );
+
+  Serial1.println(
+    "NO BALL"
+  );
+}
