@@ -1,1 +1,379 @@
+#include <Wire.h>
+#include <math.h>
 
+const byte NUM_SENSORS = 16;
+
+const byte sensorPins[NUM_SENSORS] = {
+  0, 1, 2, 3,
+  4, 5, 6, 7,
+  8, 9, 10, 11,
+  12, 13, 14, 15
+};
+
+
+// I2C address of the ATmega328PB
+const byte I2C_ADDRESS = 0x12;
+
+
+// Sensor data
+int pulseCounts[NUM_SENSORS];
+
+bool lastStates[NUM_SENSORS];
+
+
+// Trigonometry values
+float sensorCos[NUM_SENSORS];
+float sensorSin[NUM_SENSORS];
+
+
+// Line information
+bool lineDetected = false;
+
+byte lineDirection = 0;
+
+int lineStrength = 0;
+
+
+// Direction values
+//
+// 0 = NO LINE
+// 1 = FRONT
+// 2 = FRONT RIGHT
+// 3 = RIGHT
+// 4 = BACK RIGHT
+// 5 = BACK
+// 6 = BACK LEFT
+// 7 = LEFT
+// 8 = FRONT LEFT
+
+
+void setup() {
+
+  Serial.begin(115200);
+
+  while (!Serial && millis() < 2000);
+
+
+  // Initialise sensors
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+
+    pinMode(
+      sensorPins[i],
+      INPUT
+    );
+
+    lastStates[i] = HIGH;
+
+
+    // Sensor angle
+
+    float angleRadians =
+      (i * 22.5) *
+      (PI / 180.0);
+
+
+    sensorCos[i] =
+      cos(angleRadians);
+
+    sensorSin[i] =
+      sin(angleRadians);
+  }
+
+
+  // I2C slave
+
+  Wire.begin(I2C_ADDRESS);
+
+  Wire.onRequest(sendLineData);
+
+
+  Serial.println("ATmega328PB Line Controller");
+  Serial.println("I2C Address: 0x12");
+  Serial.println("Ready");
+}
+
+
+void loop() {
+
+  // Reset pulse counts
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+
+    pulseCounts[i] = 0;
+  }
+
+
+  // Sample sensors for 10 ms
+
+  unsigned long startTime =
+    micros();
+
+
+  while (
+    micros() - startTime <
+    10000
+  ) {
+
+    for (int i = 0; i < NUM_SENSORS; i++) {
+
+      bool currentState =
+        digitalRead(
+          sensorPins[i]
+        );
+
+
+      if (
+        currentState == LOW &&
+        lastStates[i] == HIGH
+      ) {
+
+        pulseCounts[i]++;
+      }
+
+
+      lastStates[i] =
+        currentState;
+    }
+  }
+
+
+  // Calculate line information
+
+  calculateLine();
+
+
+  // Serial debugging
+
+  printLineData();
+
+
+  delay(2);
+}
+
+
+// Calculate line position
+
+void calculateLine() {
+
+  float sumX = 0.0;
+
+  float sumY = 0.0;
+
+  int totalPulses = 0;
+
+
+  for (int i = 0; i < NUM_SENSORS; i++) {
+
+    if (pulseCounts[i] > 0) {
+
+      sumX +=
+        pulseCounts[i] *
+        sensorCos[i];
+
+
+      sumY +=
+        pulseCounts[i] *
+        sensorSin[i];
+
+
+      totalPulses +=
+        pulseCounts[i];
+    }
+  }
+
+
+  // No line detected
+
+  if (totalPulses < 4) {
+
+    lineDetected = false;
+
+    lineDirection = 0;
+
+    lineStrength = 0;
+
+    return;
+  }
+
+
+  // Line detected
+
+  lineDetected = true;
+
+
+  // Strength
+
+  lineStrength =
+    constrain(
+      totalPulses,
+      0,
+      255
+    );
+
+
+  // Calculate direction
+
+  float angle =
+    atan2(
+      sumY,
+      sumX
+    ) *
+    (180.0 / PI);
+
+
+  if (angle < 0) {
+
+    angle += 360.0;
+  }
+
+
+  // Convert angle to direction
+
+  if (
+    angle >= 337.5 ||
+    angle < 22.5
+  ) {
+
+    lineDirection = 1;
+  }
+
+  else if (angle < 67.5) {
+
+    lineDirection = 2;
+  }
+
+  else if (angle < 112.5) {
+
+    lineDirection = 3;
+  }
+
+  else if (angle < 157.5) {
+
+    lineDirection = 4;
+  }
+
+  else if (angle < 202.5) {
+
+    lineDirection = 5;
+  }
+
+  else if (angle < 247.5) {
+
+    lineDirection = 6;
+  }
+
+  else if (angle < 292.5) {
+
+    lineDirection = 7;
+  }
+
+  else {
+
+    lineDirection = 8;
+  }
+}
+
+
+// I2C response
+
+void sendLineData() {
+
+  byte data[3];
+
+
+  // Byte 0
+  // 0 = no line
+  // 1 = line detected
+
+  data[0] =
+    lineDetected ? 1 : 0;
+
+
+  // Byte 1
+  // Direction
+
+  data[1] =
+    lineDirection;
+
+
+  // Byte 2
+  // Strength
+
+  data[2] =
+    lineStrength;
+
+
+  Wire.write(
+    data,
+    3
+  );
+}
+
+
+// Serial debugging
+
+void printLineData() {
+
+  Serial.print("Line: ");
+
+  if (lineDetected) {
+
+    Serial.print("YES");
+
+  }
+  else {
+
+    Serial.print("NO");
+  }
+
+
+  Serial.print(" | Direction: ");
+
+  Serial.print(
+    getDirectionName()
+  );
+
+
+  Serial.print(" | Strength: ");
+
+  Serial.println(
+    lineStrength
+  );
+}
+
+
+// Direction text
+
+const char* getDirectionName() {
+
+  switch (lineDirection) {
+
+    case 1:
+      return "FRONT";
+
+    case 2:
+      return "FRONT RIGHT";
+
+    case 3:
+      return "RIGHT";
+
+    case 4:
+      return "BACK RIGHT";
+
+    case 5:
+      return "BACK";
+
+    case 6:
+      return "BACK LEFT";
+
+    case 7:
+      return "LEFT";
+
+    case 8:
+      return "FRONT LEFT";
+
+    default:
+      return "NONE";
+  }
+}
